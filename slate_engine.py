@@ -369,8 +369,16 @@ def build_lineups(players, slots, cap, max_per_team, core, ban, n, noise, min_sa
 
 
 # ---------------------------------------------------------------- the field (opponents)
-def build_field(players, slots, cap, max_per_team, n, min_frac=0.96, iters=4, seed=1):
-    """Random lineups whose player exposure matches projected ownership (what small-field opponents look like)."""
+FIELD_STRENGTH = {"Casual": (1.0, 0.94), "Typical": (0.6, 0.97), "Sharp": (0.3, 0.985)}  # share kept, min salary
+
+
+def build_field(players, slots, cap, max_per_team, n, min_frac=None, iters=4, seed=1, strength="Typical"):
+    """Lineups whose player exposure matches projected ownership. Stronger fields keep only the
+    best-projected share of them and spend more of the cap, like real players do."""
+    keep, mf = FIELD_STRENGTH.get(strength, FIELD_STRENGTH["Typical"])
+    min_frac = mf if min_frac is None else min_frac
+    target = n
+    n = int(np.ceil(n / keep))
     rng = np.random.default_rng(seed)
     p = players[(players["proj"] > 0) & players["elig"].map(len).gt(0)].reset_index(drop=True)
     P = len(p)
@@ -409,6 +417,9 @@ def build_field(players, slots, cap, max_per_team, n, min_frac=0.96, iters=4, se
         exp = np.bincount(np.array(lineups).ravel(), minlength=P) / len(lineups) * 100
         w = w * np.clip((own + 0.5) / (exp + 0.5), 0.5, 2.0)   # nudge weights toward projected ownership
     ids = p["id"].to_numpy()
+    if lineups and keep < 1:
+        proj = p["proj"].to_numpy(float)
+        lineups = sorted(lineups, key=lambda l: -proj[l].sum())[:target]
     return [tuple(ids[i] for i in l) for l in lineups]
 
 
@@ -441,28 +452,83 @@ def incidence(lineups, id_index):
     return M
 
 
-def contest_sim(candidates, field, players, sport, field_size, n_sims=2000, cash_frac=0.2, seed=3, model=None):
-    """Each candidate vs (field_size - 1) opponents drawn from the field pool, n_sims times."""
+def parse_payouts(text):
+    """'1st $40.00 / 5th - 6th $7.50 / 30-55: 1.5' lines -> list of prizes by finishing place (index 0 = 1st)."""
+    prizes = {}
+    for line in str(text).splitlines():
+        nums = re.findall(r"\d[\d,]*(?:\.\d+)?", line)
+        if len(nums) < 2:
+            continue
+        vals = [float(x.replace(",", "")) for x in nums]
+        lo, hi, amt = (vals[0], vals[1], vals[-1]) if len(vals) >= 3 else (vals[0], vals[0], vals[-1])
+        for place in range(int(lo), int(hi) + 1):
+            prizes[place] = amt
+    if not prizes:
+        return []
+    out = [0.0] * max(prizes)
+    for place, amt in prizes.items():
+        out[place - 1] = amt
+    return out
+
+
+def contest_sim(candidates, field, players, sport, field_size, n_sims=2000, my_entries=1, payouts=None,
+                seed=3, model=None):
+    """Each candidate vs the other entries in the contest (opponents drawn from the field pool), n_sims times.
+    Returns a table per candidate plus the raw sim arrays needed to pick a set of entries."""
     id_index = {pid: j for j, pid in enumerate(players["id"])}
     scores = simulate_scores(players, sport, n_sims, seed=seed, model=model).astype(np.float32)
     cand = scores @ incidence(candidates, id_index).T          # sims x candidates
     fld = scores @ incidence(field, id_index).T                # sims x field pool
     rng = np.random.default_rng(seed + 1)
-    k = max(field_size - 1, 1)
+    k = max(field_size - max(my_entries, 1), 1)                # opponents (your other entries are added later)
     opp = np.take_along_axis(fld, rng.integers(0, fld.shape[1], size=(n_sims, k)), axis=1)
     opp.sort(axis=1)
-    places = max(1, int(round(field_size * cash_frac)))
-    win = np.zeros(cand.shape[1])
-    cash = np.zeros(cand.shape[1])
-    pct = np.zeros(cand.shape[1])
-    for s in range(n_sims):
-        above = k - np.searchsorted(opp[s], cand[s], side="right")   # opponents who beat this lineup
-        rank = above + 1
-        win += rank == 1
-        cash += rank <= places
-        pct += 1 - (rank - 1) / field_size
-    return pd.DataFrame({"win": win / n_sims * 100, "cash": cash / n_sims * 100,
-                         "avg_beat": pct / n_sims * 100, "mean": cand.mean(0), "p90": np.percentile(cand, 90, 0)})
+    above = np.empty(cand.shape, dtype=np.int32)
+    for s_ in range(n_sims):
+        above[s_] = k - np.searchsorted(opp[s_], cand[s_], side="right")   # opponents who beat this lineup
+    rank = above + 1
+    pay = payout_table(payouts, field_size)
+    places = int((pay > 0).sum()) if payouts else max(1, int(round(field_size * 0.2)))
+    out = pd.DataFrame({"win": (rank == 1).mean(0) * 100, "cash": (rank <= places).mean(0) * 100,
+                        "mean": cand.mean(0), "p90": np.percentile(cand, 90, 0)})
+    out["ev"] = pay[np.minimum(rank, len(pay) - 1)].mean(0) if payouts else np.nan
+    return out, {"cand": cand, "above": above, "pay": pay}
+
+
+def payout_table(payouts, field_size):
+    """Prize by rank (index = rank), padded with zeros; index 0 unused."""
+    pay = np.zeros(field_size + 2)
+    for i, amt in enumerate(payouts or []):
+        if i + 1 < len(pay):
+            pay[i + 1] = amt
+    return pay
+
+
+def pick_set(lineups, sim, n, max_shared, ev_order):
+    """Choose n lineups that together win the most money: each pick accounts for your other entries
+    (they can't both finish 1st, and they push each other down the standings)."""
+    cand, above, pay = sim["cand"], sim["above"], sim["pay"]
+    top = len(pay) - 1
+    chosen = []
+    sets = [set(l) for l in lineups]
+    for _ in range(min(n, len(lineups))):
+        beat_c = np.zeros(cand.shape, dtype=np.int32)          # chosen entries that beat each candidate
+        for t in chosen:
+            beat_c += cand[:, [t]] > cand
+        total = pay[np.minimum(1 + above + beat_c, top)].astype(np.float64)
+        for t in chosen:                                         # candidate pushes chosen entries down
+            others = sum((cand[:, u] > cand[:, t]).astype(np.int32) for u in chosen if u != t) \
+                if len(chosen) > 1 else 0
+            rt = 1 + above[:, t] + others
+            total += pay[np.minimum(rt[:, None] + (cand > cand[:, [t]]), top)]
+        score = total.mean(0)
+        ok = np.array([i not in chosen and all(len(sets[i] & sets[t]) <= max_shared for t in chosen)
+                       for i in range(len(lineups))])
+        if not ok.any():
+            break
+        score[~ok] = -np.inf
+        chosen.append(int(np.argmax(score)))
+    return chosen, (float(score[chosen[-1]]) if chosen else 0.0)
 
 
 # ---------------------------------------------------------------- picking + filling the entries file

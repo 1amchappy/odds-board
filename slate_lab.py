@@ -155,10 +155,32 @@ with tab_build:
         st.info("Add your FanDuel entries upload template or DKEntries file. It has each player's positions, team "
                 "and game, which the builder and the sim need.")
     else:
+        DEFAULT_PAYOUTS = ("1st $40.00\n2nd $20.00\n3rd $15.00\n4th $10.00\n5th - 6th $7.50\n7th - 10th $5.00\n"
+                           "11th - 16th $2.50\n17th - 29th $2.00\n30th - 55th $1.50")
+        st.markdown("**Your contest**")
+        c1, c2, c3 = st.columns(3)
+        field_size = c1.number_input("Entries in contest", 2, 5000, 237, key="lab_field")
+        my_n = c2.number_input("Your entries", 1, 150, 1, key="lab_myn")
+        fee = c3.number_input("Entry fee ($)", 0.0, 10000.0, 1.0, 0.25, key="lab_fee")
+        pay_text = st.text_area("Payouts (paste the prize list from the contest page, one line per place or range)",
+                                DEFAULT_PAYOUTS, height=150, key="lab_payouts")
+        payouts = E.parse_payouts(pay_text)
+        if payouts:
+            st.caption(f"Pays {len(payouts)} places · 1st ${payouts[0]:,.2f} · total ${sum(payouts):,.2f}"
+                       + (f" · min cash ${payouts[-1]:,.2f}" if len(payouts) > 1 else "")
+                       + (f" · rake {1 - sum(payouts) / (field_size * fee):.0%}" if fee else ""))
+        else:
+            st.caption("No payouts entered: lineups are ranked by win % instead of expected winnings.")
         c1, c2 = st.columns(2)
-        field_size = c1.number_input("Contest size (entries)", 2, 1000, 20, key="lab_field")
+        strength = c1.select_slider("Field strength", ["Casual", "Typical", "Sharp"], "Typical", key="lab_strength",
+                                    help="Sharper fields build higher-projected lineups. Most small-stakes fields "
+                                         "with experienced players are Typical to Sharp.")
         n_build = c2.number_input("Lineups to build", 10, 300, 80, step=10, key="lab_nbuild",
                                   help="About 6 per second.")
+        n_slots = len(ent["slots"])
+        shared = st.slider("Most players two of your lineups can share", 1, n_slots - 1, max(1, n_slots - 3),
+                           key="lab_shared", help="Only matters with more than one entry in a contest.") \
+            if my_n > 1 else n_slots
         use_uni = st.toggle("Also test Sim Savant's lineups that contain the core", value=uni is not None,
                             disabled=uni is None, key="lab_use_uni")
         with st.expander("Advanced"):
@@ -192,60 +214,109 @@ with tab_build:
                         if ordered and frozenset(ordered) not in cands:
                             cands[frozenset(ordered)] = (ordered, "Sim Savant")
                     st.write(f"Added {len(pool)} Sim Savant lineups with the core.")
-                st.write("Building the field from projected ownership...")
-                field = E.build_field(players, slots, cap, mpt, 400)
-                st.write(f"Simming {len(cands)} lineups vs {field_size - 1} opponents, {n_sims:,} times...")
+                st.write(f"Building a {strength.lower()} field from projected ownership...")
+                field = E.build_field(players, slots, cap, mpt, 400, strength=strength)
+                st.write(f"Simming {len(cands)} lineups in a {field_size}-entry contest, {n_sims:,} times...")
                 lineups = [v[0] for v in cands.values()]
-                res = E.contest_sim(lineups, field, players, sport, int(field_size), int(n_sims),
-                                    model={"cv": cv, "team": corr_t, "game": corr_g})
+                res, sim = E.contest_sim(lineups, field, players, sport, int(field_size), int(n_sims),
+                                         my_entries=int(my_n), payouts=payouts,
+                                         model={"cv": cv, "team": corr_t, "game": corr_g})
                 res["ids"] = lineups
                 res["source"] = [v[1] for v in cands.values()]
                 pi = players.set_index("id")
                 res["salary"] = [pi.loc[list(l), "salary"].sum() for l in lineups]
                 res["proj"] = [pi.loc[list(l), "proj"].sum() for l in lineups]
                 res["own"] = [pi.loc[list(l), "own"].fillna(0).sum() for l in lineups]
-                res = res.sort_values(["win", "cash"], ascending=False).reset_index(drop=True)
+                chosen, set_ev = [], None
+                if my_n > 1:
+                    st.write(f"Picking your best set of {my_n}...")
+                    order = res["ev"].fillna(res["win"]).to_numpy()
+                    sim_for_set = sim if payouts else {**sim, "pay": E.payout_table([1.0], int(field_size))}
+                    chosen, set_ev = E.pick_set(lineups, sim_for_set, int(my_n), shared, order)
+                res["in_set"] = False
+                res.loc[chosen, "in_set"] = True
+                res["set_order"] = np.nan
+                for k_, c_ in enumerate(chosen):
+                    res.loc[c_, "set_order"] = k_
+                rank_cols = ["ev", "win"] if payouts else ["win", "cash"]
+                res = res.sort_values(rank_cols, ascending=False).reset_index(drop=True)
                 st.session_state.lab_results = {"res": res, "field_size": int(field_size), "slots": slots,
-                                                "key": digest(store["projections"][1], *core)}
+                                                "payouts": payouts, "fee": float(fee), "my_n": int(my_n),
+                                                "set_ev": set_ev, "places": len(payouts) if payouts else None}
                 status.update(label=f"Done: {len(res)} lineups simmed", state="complete", expanded=False)
 
         R = st.session_state.get("lab_results")
         if R:
-            res = R["res"]
-            best = res.iloc[0]
-            st.subheader("Best lineup")
-            st.markdown(f"Wins **{best['win']:.1f}%** of {R['field_size']}-entry contests "
-                        f"(a random entry wins {100 / R['field_size']:.1f}%) · top 20% in {best['cash']:.0f}% · "
-                        f"proj {best['proj']:.1f} · own {best['own']:.0f}% · ${best['salary']:,.0f} · {best['source']}")
+            res, fee_, has_pay = R["res"], R["fee"], bool(R["payouts"])
+            cash_label = f"Cash (top {R['places']})" if has_pay else "Top 20%"
             pi = players.set_index("id")
-            st.dataframe(pd.DataFrame({"Slot": R["slots"], "Player": [pi.at[i, "name"] for i in best["ids"]],
-                                       "Team": [pi.at[i, "team"] for i in best["ids"]],
-                                       "Sal": [pi.at[i, "salary"] for i in best["ids"]],
-                                       "Proj": [pi.at[i, "proj"] for i in best["ids"]],
-                                       "Own": [pi.at[i, "own"] for i in best["ids"]]}),
-                         hide_index=True, width="stretch",
-                         column_config={"Sal": st.column_config.NumberColumn(format="$%d"),
-                                        "Proj": st.column_config.NumberColumn(format="%.1f"),
-                                        "Own": st.column_config.NumberColumn(format="%.0f%%")})
+
+            def lineup_table(ids):
+                return pd.DataFrame({"Slot": R["slots"], "Player": [pi.at[i, "name"] for i in ids],
+                                     "Team": [pi.at[i, "team"] for i in ids], "Sal": [pi.at[i, "salary"] for i in ids],
+                                     "Proj": [pi.at[i, "proj"] for i in ids], "Own": [pi.at[i, "own"] for i in ids]})
+
+            tcfg = {"Sal": st.column_config.NumberColumn(format="$%d"),
+                    "Proj": st.column_config.NumberColumn(format="%.1f"),
+                    "Own": st.column_config.NumberColumn(format="%.0f%%")}
+
+            def summary(r):
+                bits = []
+                if has_pay:
+                    bits.append(f"avg **${r['ev']:.2f}** back per ${fee_:g} entry"
+                                + (f" (**{r['ev'] / fee_ - 1:+.0%} ROI**)" if fee_ else ""))
+                bits += [f"wins {r['win']:.1f}%", f"{cash_label.lower()} {r['cash']:.0f}%",
+                         f"proj {r['proj']:.1f}", f"own {r['own']:.0f}%", f"${r['salary']:,.0f}", r["source"]]
+                return " · ".join(bits)
+
+            if R["my_n"] > 1 and res["in_set"].any():
+                picks = res[res["in_set"]].sort_values("set_order")
+                st.subheader(f"Your best {len(picks)} entries")
+                if R["set_ev"] is not None and has_pay:
+                    cost = fee_ * len(picks)
+                    st.markdown(f"Together they average **${R['set_ev']:.2f}** back on ${cost:g}"
+                                + (f" (**{R['set_ev'] / cost - 1:+.0%} ROI**)" if cost else "")
+                                + ". Picked as a set, so they don't all need the same players to hit.")
+                for k_, (_, r) in enumerate(picks.iterrows(), 1):
+                    with st.expander(f"Entry {k_}: " + ", ".join(name_of[i] for i in r["ids"] if i not in set(core))
+                                     [:90], expanded=k_ == 1):
+                        st.markdown(summary(r))
+                        st.dataframe(lineup_table(r["ids"]), hide_index=True, width="stretch", column_config=tcfg)
+                ex = pd.Series([i for ids in picks["ids"] for i in ids]).value_counts() / len(picks) * 100
+                st.caption("Exposure: " + ", ".join(f"{name_of[i]} {v:.0f}%" for i, v in ex.items()))
+            else:
+                best = res.iloc[0]
+                st.subheader("Best lineup")
+                st.markdown(summary(best) + f" · a random entry wins {100 / R['field_size']:.1f}%")
+                st.dataframe(lineup_table(best["ids"]), hide_index=True, width="stretch", column_config=tcfg)
 
             st.subheader("All lineups")
+            st.caption("Win % and ROI assume the field strength you picked. Use them to rank lineups, not as exact odds.")
             core_set = set(core)
-            show = pd.DataFrame({
-                "Win": res["win"], "Top 20%": res["cash"], "Proj": res["proj"], "Own": res["own"],
-                "Sal": res["salary"], "From": res["source"],
-                "Players (besides core)": res["ids"].map(lambda ids: ", ".join(name_of[i] for i in ids if i not in core_set)),
-            })
+            show = pd.DataFrame({"Pick": np.where(res["in_set"], "✅", "")})
+            if has_pay:
+                show["ROI"] = (res["ev"] / fee_ - 1) * 100 if fee_ else np.nan
+                show["Avg $"] = res["ev"]
+            show["Win"] = res["win"]
+            show[cash_label] = res["cash"]
+            show["Proj"], show["Own"], show["Sal"], show["From"] = res["proj"], res["own"], res["salary"], res["source"]
+            show["Players (besides core)"] = res["ids"].map(lambda ids: ", ".join(name_of[i] for i in ids
+                                                                                    if i not in core_set))
+            if not res["in_set"].any():
+                show = show.drop(columns="Pick")
             st.dataframe(show.head(100), hide_index=True, width="stretch", height=420, column_config={
+                "ROI": st.column_config.NumberColumn(format="%+.0f%%"),
+                "Avg $": st.column_config.NumberColumn(format="$%.2f"),
                 "Win": st.column_config.NumberColumn(format="%.1f%%"),
-                "Top 20%": st.column_config.NumberColumn(format="%.0f%%"),
+                cash_label: st.column_config.NumberColumn(format="%.0f%%"),
                 "Proj": st.column_config.NumberColumn(format="%.1f"),
                 "Own": st.column_config.NumberColumn(format="%.0f%%"),
-                "Sal": st.column_config.NumberColumn(format="$%d")})
+                "Sal": st.column_config.NumberColumn(format="$%d"), "Pick": st.column_config.TextColumn(width=40)})
             slot_cols = [s if R["slots"][:k].count(s) == 0 else f"{s}{R['slots'][:k].count(s) + 1}"
                          for k, s in enumerate(R["slots"])]
             out = pd.concat([pd.DataFrame([[name_of[i] for i in ids] for ids in res["ids"]], columns=slot_cols),
-                             res[["win", "cash", "proj", "own", "salary", "source"]].round(2)
-                             .rename(columns={"win": "win_pct", "cash": "top20_pct"})], axis=1)
+                             res[["ev", "win", "cash", "proj", "own", "salary", "source", "in_set"]].round(3)
+                             .rename(columns={"ev": "avg_payout", "win": "win_pct", "cash": "cash_pct"})], axis=1)
             st.download_button("⬇️ Download lineups CSV", out.to_csv(index=False).encode(), "slate_lab_lineups.csv",
                                "text/csv")
 
@@ -262,10 +333,13 @@ with tab_entries:
         st.dataframe(summ[["contest_name", "Entries"]].rename(columns={"contest_name": "Contest"}),
                      hide_index=True, width="stretch")
         n_slots = len(R["slots"])
-        shared = st.slider("Most players two lineups in the same contest can share", 1, n_slots - 1,
-                           max(1, n_slots - 3), key="lab_shared",
-                           help="Only matters when you have several entries in one contest.")
-        picks = E.pick_for_entries(list(R["res"]["ids"]), e, shared)
+        shared = st.session_state.get("lab_shared", n_slots)
+        rres = R["res"]
+        ranked = list(rres[rres["in_set"]].sort_values("set_order")["ids"]) + list(rres[~rres["in_set"]]["ids"])
+        st.caption(f"Your best set of {R['my_n']} goes into each contest first, then the next best lineups "
+                   "if a contest has more entries." if R["my_n"] > 1 else
+                   "The top lineup goes into each contest, then the next best if a contest has more entries.")
+        picks = E.pick_for_entries(ranked, e, shared)
         short = len(e) - len(picks)
         if short:
             st.warning(f"{short} entries left as they were: not enough different lineups. Build more or allow "
