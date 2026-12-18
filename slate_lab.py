@@ -38,6 +38,7 @@ with st.expander("📂 Files" + (f" · {len(store)} loaded" if store else ""), e
         st.session_state.lab_files = {}
         st.session_state.lab_up_n = st.session_state.get("lab_up_n", 0) + 1
         st.session_state.pop("lab_results", None)
+        st.session_state.pop("lab_by_contest", None)
         st.rerun()
 
 if "projections" not in store:
@@ -64,6 +65,7 @@ def load_all(proj_bytes, entries_bytes, entries_kind, uni_bytes):
     uni = None
     if uni_bytes:
         _, uni = E.load_lineups(E.read_rows(uni_bytes))
+        uni = E.resolve_lineups(uni, players)
     return proj, ent, players, uni
 
 
@@ -77,8 +79,14 @@ except ValueError as e:
 
 name_of = dict(zip(players["id"], players["name"]))
 site = ent["site"] if ent else ("FanDuel" if "-" in str(players["id"].iloc[0]) else "DraftKings")
-sport = E.infer_sport(ent["slots"]) if ent else None
-label_of = {r.id: f"{r.name} ({r.pos or '?'}, ${(r.salary or 0) / 1000:.1f}K)" for r in players.itertuples()}
+sport = E.infer_sport(ent["slots"], ent["pool"]) if ent else None
+showdown = E.is_showdown(ent["slots"]) if ent else players["role"].notna().any()
+label_of = {r.id: f"{r.name}{' (any spot' if showdown and E.base_of(r.id) == r.id else ' ('}"
+                  f"{', ' if showdown and E.base_of(r.id) == r.id else ''}{r.pos or '?'}, ${(r.salary or 0) / 1000:.1f}K)"
+            for r in players.itertuples()}
+if showdown:
+    st.caption(f"Single-game slate · {site} · the bonus spot scores "
+               f"{players['mult'].max():.1f}x" + (f" · {sport}" if sport else ""))
 
 tab_sims, tab_core, tab_build, tab_entries = st.tabs(["1 · Sim results", "2 · Core", "3 · Build & sim", "4 · Entries"])
 
@@ -132,6 +140,12 @@ with tab_core:
             st.session_state.lab_core = sugg
             st.rerun()
     options = list(players.loc[players["proj"] > 0].sort_values("proj", ascending=False)["id"])
+    for k_ in ("lab_core", "lab_fade"):            # drop picks from an earlier slate
+        if k_ in st.session_state:
+            st.session_state[k_] = [x for x in st.session_state[k_] if x in options]
+    if showdown:
+        st.caption("Pick **a player (any spot)** to lock him in anywhere, or **his MVP / Captain version** to lock him "
+                   "in that spot.")
     core = st.multiselect("Core (locked in every lineup)", options, format_func=lambda i: label_of.get(i, i),
                           key="lab_core", max_selections=5)
     fade = st.multiselect("Fade (never used)", options,
@@ -155,15 +169,24 @@ with tab_build:
         st.info("Add your FanDuel entries upload template or DKEntries file. It has each player's positions, team "
                 "and game, which the builder and the sim need.")
     else:
-        DEFAULT_PAYOUTS = ("1st $40.00\n2nd $20.00\n3rd $15.00\n4th $10.00\n5th - 6th $7.50\n7th - 10th $5.00\n"
-                           "11th - 16th $2.50\n17th - 29th $2.00\n30th - 55th $1.50")
-        st.markdown("**Your contest**")
+        contests = ent["entries"].groupby(["contest_id", "contest_name"], sort=False).agg(
+            n=("entry_id", "size"), fee=("entry_fee", "first")).reset_index()
+        c_label = {r.contest_id: f"{r.contest_name} · your entries: {r.n}" for r in contests.itertuples()}
+        if st.session_state.get("lab_contest") not in c_label:
+            st.session_state.pop("lab_contest", None)
+        cid = st.selectbox("Contest", list(c_label), key="lab_contest", format_func=lambda c: c_label[c])
+        crow = contests.set_index("contest_id").loc[cid]
+        st.caption("Each contest keeps its own settings and results. Run Build & sim once per contest; the Entries "
+                   "tab fills every contest from its own run.")
         c1, c2, c3 = st.columns(3)
-        field_size = c1.number_input("Entries in contest", 2, 5000, 237, key="lab_field")
-        my_n = c2.number_input("Your entries", 1, 150, 1, key="lab_myn")
-        fee = c3.number_input("Entry fee ($)", 0.0, 10000.0, 1.0, 0.25, key="lab_fee")
+        field_size = c1.number_input("Entries in contest", 2, 500000, 100, key=f"lab_field_{cid}",
+                                     help="The contest's total size (e.g. 237 for 187/237).")
+        my_n = c2.number_input("Your entries", 1, 150, int(crow["n"]), key=f"lab_myn_{cid}")
+        fee = c3.number_input("Entry fee ($)", 0.0, 10000.0, float(E.num(crow["fee"]) or 0.0), 0.25,
+                              key=f"lab_fee_{cid}")
         pay_text = st.text_area("Payouts (paste the prize list from the contest page, one line per place or range)",
-                                DEFAULT_PAYOUTS, height=150, key="lab_payouts")
+                                "", height=150, key=f"lab_payouts_{cid}",
+                                placeholder="1st $40.00\n2nd $20.00\n5th - 6th $7.50\n30th - 55th $1.50")
         payouts = E.parse_payouts(pay_text)
         if payouts:
             st.caption(f"Pays {len(payouts)} places · 1st ${payouts[0]:,.2f} · total ${sum(payouts):,.2f}"
@@ -178,15 +201,20 @@ with tab_build:
         n_build = c2.number_input("Lineups to build", 10, 300, 80, step=10, key="lab_nbuild",
                                   help="About 6 per second.")
         n_slots = len(ent["slots"])
-        shared = st.slider("Most players two of your lineups can share", 1, n_slots - 1, max(1, n_slots - 3),
-                           key="lab_shared", help="Only matters with more than one entry in a contest.") \
+        shared = st.slider("Most players two of your lineups can share", 1, n_slots - 1,
+                           n_slots - 1 if showdown else max(1, n_slots - 3),
+                           key=f"lab_shared_{'sd' if showdown else 'main'}", help="Only matters with more than one entry in a contest.") \
             if my_n > 1 else n_slots
+        no_opp_goalie = st.toggle("No skaters against my goalie", value=True, key="lab_goalie_rule",
+                                  help="Skips lineups with skaters playing against your goalie.") \
+            if sport == "NHL" else False
         use_uni = st.toggle("Also test Sim Savant's lineups that contain the core", value=uni is not None,
                             disabled=uni is None, key="lab_use_uni")
         with st.expander("Advanced"):
             noise = st.slider("Build variety (projection randomness)", 0.0, 0.5, 0.2, 0.05, key="lab_noise")
             cap = E.CAPS.get((site, sport), 60000 if site == "FanDuel" else 50000)
-            min_sal = st.slider("Minimum salary", int(cap * 0.9), cap, int(cap * 0.97), 100, key="lab_minsal")
+            min_sal = st.slider("Minimum salary", int(cap * 0.8), cap, int(cap * (0.9 if showdown else 0.97)), 100,
+                                key=f"lab_minsal_{'sd' if showdown else 'main'}")
             n_sims = st.select_slider("Sims", [500, 1000, 2000, 5000], 2000, key="lab_sims")
             m = E.SPORT_MODEL[sport]
             cv = st.slider("Outcome spread (higher = more boom/bust)", 0.1, 1.2, m["cv"], 0.02, key="lab_cv")
@@ -198,16 +226,21 @@ with tab_build:
         if st.button("🧪 Build & sim", type="primary", width="stretch"):
             slots = ent["slots"]
             fade = [f for f in fade if f not in core]
-            mpt = E.MAX_PER_TEAM[site]
+            mpt = E.max_per_team_for(site, slots)
             with st.status("Working...", expanded=True) as status:
                 st.write(f"Building {n_build} lineups around the core...")
-                built = E.build_lineups(players, slots, cap, mpt, core, fade, int(n_build), noise, min_sal)
+                built = E.build_lineups(players, slots, cap, mpt, core, fade, int(n_build), noise, min_sal,
+                                        no_opp_goalie=no_opp_goalie)
                 if not built:
                     status.update(label="That core doesn't fit under the cap with these settings.", state="error")
                     st.stop()
                 cands = {frozenset(l): (l, "Built") for l in built}
                 if use_uni and uni is not None:
-                    mask = E.contains_all(uni, core) & ~uni["ids"].map(lambda ids: any(f in ids for f in fade)).to_numpy()
+                    fade_hit = uni["ids"].map(lambda ids: any((f in ids) if E.base_of(f) != f else
+                                                              (f in E.bases(ids)) for f in fade)).to_numpy()
+                    mask = E.contains_all(uni, core) & ~fade_hit
+                    if no_opp_goalie:
+                        mask &= uni["ids"].map(lambda ids: E.goalie_conflicts(ids, players) == 0).to_numpy()
                     pool = uni[mask].sort_values(E.rank_key(uni, "p90"), ascending=False).head(150)
                     for ids in pool["ids"]:
                         ordered = E.order_for_slots(ids, players, slots)
@@ -229,10 +262,10 @@ with tab_build:
                 res["own"] = [pi.loc[list(l), "own"].fillna(0).sum() for l in lineups]
                 chosen, set_ev = [], None
                 if my_n > 1:
-                    st.write(f"Picking your best set of {my_n}...")
+                    st.write(f"Picking your best set of {min(my_n, 20)}...")
                     order = res["ev"].fillna(res["win"]).to_numpy()
                     sim_for_set = sim if payouts else {**sim, "pay": E.payout_table([1.0], int(field_size))}
-                    chosen, set_ev = E.pick_set(lineups, sim_for_set, int(my_n), shared, order)
+                    chosen, set_ev = E.pick_set(lineups, sim_for_set, int(min(my_n, 20)), shared, order)
                 res["in_set"] = False
                 res.loc[chosen, "in_set"] = True
                 res["set_order"] = np.nan
@@ -240,12 +273,14 @@ with tab_build:
                     res.loc[c_, "set_order"] = k_
                 rank_cols = ["ev", "win"] if payouts else ["win", "cash"]
                 res = res.sort_values(rank_cols, ascending=False).reset_index(drop=True)
-                st.session_state.lab_results = {"res": res, "field_size": int(field_size), "slots": slots,
-                                                "payouts": payouts, "fee": float(fee), "my_n": int(my_n),
-                                                "set_ev": set_ev, "places": len(payouts) if payouts else None}
+                st.session_state.setdefault("lab_by_contest", {})[cid] = {
+                    "res": res, "field_size": int(field_size), "slots": slots, "payouts": payouts, "fee": float(fee),
+                    "my_n": int(my_n), "set_ev": set_ev, "places": len(payouts) if payouts else None,
+                    "contest": crow["contest_name"]}
+                st.session_state.lab_results = st.session_state.lab_by_contest[cid]
                 status.update(label=f"Done: {len(res)} lineups simmed", state="complete", expanded=False)
 
-        R = st.session_state.get("lab_results")
+        R = st.session_state.get("lab_by_contest", {}).get(cid)
         if R:
             res, fee_, has_pay = R["res"], R["fee"], bool(R["payouts"])
             cash_label = f"Cash (top {R['places']})" if has_pay else "Top 20%"
@@ -272,6 +307,9 @@ with tab_build:
             if R["my_n"] > 1 and res["in_set"].any():
                 picks = res[res["in_set"]].sort_values("set_order")
                 st.subheader(f"Your best {len(picks)} entries")
+                if R["my_n"] > len(picks):
+                    st.caption(f"The top {len(picks)} are picked as a set. Your other {R['my_n'] - len(picks)} entries "
+                               "are filled from the next best lineups on the Entries tab.")
                 if R["set_ev"] is not None and has_pay:
                     cost = fee_ * len(picks)
                     st.markdown(f"Together they average **${R['set_ev']:.2f}** back on ${cost:g}"
@@ -329,17 +367,22 @@ with tab_entries:
         st.info("Run **Build & sim** first.")
     else:
         e = ent["entries"]
-        summ = e.groupby(["contest_id", "contest_name"], sort=False).size().reset_index(name="Entries")
-        st.dataframe(summ[["contest_name", "Entries"]].rename(columns={"contest_name": "Contest"}),
-                     hide_index=True, width="stretch")
+        by_c = st.session_state.get("lab_by_contest", {})
         n_slots = len(R["slots"])
-        shared = st.session_state.get("lab_shared", n_slots)
-        rres = R["res"]
-        ranked = list(rres[rres["in_set"]].sort_values("set_order")["ids"]) + list(rres[~rres["in_set"]]["ids"])
-        st.caption(f"Your best set of {R['my_n']} goes into each contest first, then the next best lineups "
-                   "if a contest has more entries." if R["my_n"] > 1 else
-                   "The top lineup goes into each contest, then the next best if a contest has more entries.")
-        picks = E.pick_for_entries(ranked, e, shared)
+        shared = st.session_state.get(f"lab_shared_{'sd' if showdown else 'main'}", n_slots)
+        picks, rows_ = {}, []
+        for (cid_, cname), grp in e.groupby(["contest_id", "contest_name"], sort=False):
+            Rc = by_c.get(cid_, R)
+            rr = Rc["res"]
+            ranked = list(rr[rr["in_set"]].sort_values("set_order")["ids"]) + list(rr[~rr["in_set"]]["ids"])
+            got = E.pick_for_entries(ranked, grp, shared)
+            picks.update(got)
+            rows_.append({"Contest": cname, "Entries": len(grp), "Filled": len(got),
+                          "Lineups from": "its own run" if cid_ in by_c else f"another run ({Rc['contest'][:30]})"})
+        st.dataframe(pd.DataFrame(rows_), hide_index=True, width="stretch")
+        if any(r["Lineups from"] != "its own run" for r in rows_):
+            st.caption("Contests without their own run use another contest's lineups. Pick the contest on Build & sim "
+                       "and run it to tailor its picks to its payouts.")
         short = len(e) - len(picks)
         if short:
             st.warning(f"{short} entries left as they were: not enough different lineups. Build more or allow "

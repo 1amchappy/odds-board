@@ -15,6 +15,27 @@ from scipy.optimize import Bounds, LinearConstraint, milp
 from scipy.sparse import lil_matrix
 
 CAPTAIN = re.compile(r"^(CPT|CPTN|CAPTAIN|MVP)$", re.I)
+FLEX_WORDS = {"UTIL", "FLEX", "FLX", "ANYFLEX"}
+ROLE_WORDS = {"CPT": "CPT", "CPTN": "CPT", "CAPTAIN": "CPT", "MVP": "MVP", "STAR": "STAR", "PRO": "PRO"}
+
+
+def slot_role(slot):
+    """Single-game bonus spots: 'MVP - 1.5X Points' -> 'MVP', 'CPT' -> 'CPT'; regular spots -> None."""
+    w = re.split(r"[\s\-]+", str(slot).strip())[0].upper()
+    return ROLE_WORDS.get(w)
+
+
+def is_showdown(slots):
+    return any(slot_role(x) for x in slots)
+
+
+def base_of(pid):
+    """'MVP:137993-85607' -> '137993-85607' (the player, whatever spot he's in)."""
+    return str(pid).split(":", 1)[1] if re.match(r"^(CPT|MVP|STAR|PRO):", str(pid)) else str(pid)
+
+
+def bases(ids):
+    return {base_of(i) for i in ids}
 
 # salary caps and per-team limits by site and sport (sport is inferred from the roster slots)
 CAPS = {("FanDuel", "NBA"): 60000, ("FanDuel", "NHL"): 55000, ("FanDuel", "NFL"): 60000, ("FanDuel", "MLB"): 35000,
@@ -61,7 +82,7 @@ def detect_kind(rows):
         return "fd_entries"
     if h and h[0] == "Entry ID" or any("Name + ID" in [c.strip() for c in r] for r in near):
         return "dk_entries"
-    if "DFS ID" in h and "Name" in h and ("Proj" in h or "CPT Proj" in h):
+    if "DFS ID" in h and "Name" in h and any(x == "Proj" or x.endswith(" Proj") for x in h):
         return "projections"
     if "Proj" in h and h.index("Proj") > 1 and "Salary" in h:
         return "lineups"
@@ -69,20 +90,49 @@ def detect_kind(rows):
 
 
 def load_projections(rows):
+    """Main slates: one row per player. Single-game slates (MVP / Captain columns): one row per player per
+    role, e.g. Brock Purdy (UTIL) and MVP:Brock Purdy, each with its own projection, ownership and salary."""
     h = [x.strip() for x in rows[0]]
-    if "CPT Proj" in h:
-        raise ValueError("This is a showdown slate. Slate Lab handles classic slates for now.")
-    ix = {k: h.index(k) for k in ("Name", "DFS ID", "Proj", "Own", "Salary") if k in h}
+    col = {x: i for i, x in enumerate(h)}
+    iN, iI = col["Name"], col["DFS ID"]
+    prefixes = [x[:-5] for x in h if x.endswith(" Proj")]
+    roles = [p for p in prefixes if ROLE_WORDS.get(p.upper())]
     out = []
+    if not roles:
+        for r in rows[1:]:
+            pid = str(r[iI]).strip() if len(r) > iI else ""
+            if not pid:
+                continue
+            g = lambda k: num(r[col[k]]) if k in col and len(r) > col[k] else None
+            out.append({"id": pid, "base": pid, "role": None, "mult": 1.0, "name": r[iN].strip(),
+                        "proj": g("Proj") or 0.0, "own": g("Own"), "salary": g("Salary")})
+        return pd.DataFrame(out).drop_duplicates("id")
+    flex = next((p for p in prefixes if p.upper() in FLEX_WORDS), None) or \
+        next(p for p in prefixes if p not in roles)
     for r in rows[1:]:
-        pid = str(r[ix["DFS ID"]]).strip() if len(r) > ix["DFS ID"] else ""
+        pid = str(r[iI]).strip() if len(r) > iI else ""
         if not pid:
             continue
-        out.append({"id": pid, "name": r[ix["Name"]].strip(),
-                    "proj": num(r[ix["Proj"]]) or 0.0,
-                    "own": num(r[ix["Own"]]) if "Own" in ix else None,
-                    "salary": num(r[ix["Salary"]]) if "Salary" in ix else None})
-    return pd.DataFrame(out).drop_duplicates("id")
+        g = lambda k: num(r[col[k]]) if k in col and len(r) > col[k] else None
+        name = r[iN].strip()
+        fp = g(f"{flex} Proj") or 0.0
+        out.append({"id": pid, "base": pid, "role": None, "mult": 1.0, "name": name, "proj": fp,
+                    "own": g(f"{flex} Own"), "salary": g(f"{flex} Salary")})
+        for ro in roles:
+            key = ROLE_WORDS[ro.upper()]
+            rp = g(f"{ro} Proj") or 0.0
+            out.append({"id": f"{key}:{pid}", "base": pid, "role": key, "mult": np.nan, "name": f"{name} ({ro})",
+                        "proj": rp, "own": g(f"{ro} Own"), "salary": g(f"{ro} Salary")})
+    df = pd.DataFrame(out).drop_duplicates("id")
+    # each bonus spot's multiplier, read from the projections (1.5x for MVP / Captain)
+    fl = df[df["role"].isna()].set_index("base")["proj"]
+    for key in df["role"].dropna().unique():
+        rr = df[df["role"] == key]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ratio = (rr["proj"].to_numpy() / fl.reindex(rr["base"]).to_numpy())
+        ratio = ratio[np.isfinite(ratio) & (ratio > 0)]
+        df.loc[df["role"] == key, "mult"] = float(np.median(ratio)) if len(ratio) else 1.5
+    return df
 
 
 def _cell_id(v):
@@ -95,12 +145,12 @@ def _cell_id(v):
 
 
 def load_lineups(rows):
-    """Sim Savant universe or selected-lineups export: roster slots first, then Proj and the sim columns."""
+    """Sim Savant universe or selected-lineups export: roster slots first, then Proj and the sim columns.
+    On single-game slates the bonus spot (MVP / CPT) is stored as 'MVP:<id>'."""
     h = [x.strip() for x in rows[0]]
     ip = h.index("Proj")
     slots = [re.sub(r"\.\d+$", "", s) for s in h[:ip]]
-    if any(CAPTAIN.match(s) for s in slots):
-        raise ValueError("This is a showdown slate. Slate Lab handles classic slates for now.")
+    roles = [slot_role(x) for x in slots]
 
     def col(pred):
         return next((i for i, x in enumerate(h) if pred(x)), None)
@@ -117,9 +167,10 @@ def load_lineups(rows):
         ids = [_cell_id(v) for v in r[:ip]]
         if any(not x for x in ids):
             continue
+        ids = [f"{ro}:{x}" if ro else x for ro, x in zip(roles, ids)]
         rec = {"ids": tuple(ids)}
         for k, i in cols.items():
-            if i is None:
+            if i is None or len(r) <= i:
                 continue
             rec[k] = r[i] if k == "stack" else num(r[i])
         recs.append(rec)
@@ -197,7 +248,7 @@ def load_dk_entries(rows):
             "header": rows[0], "rows": rows}
 
 
-def infer_sport(slots):
+def infer_sport(slots, pool=None):
     s = set(slots)
     if "PG" in s or "G/F" in s:
         return "NBA"
@@ -207,35 +258,90 @@ def infer_sport(slots):
         return "NHL"
     if "P" in s or "1B" in s or "SP" in s:
         return "MLB"
+    pos = set(pool["pos"]) if pool is not None and "pos" in pool else set()   # single-game: use positions
+    if pos & {"QB", "RB", "WR", "TE"}:
+        return "NFL"
+    if pos & {"PG", "SG", "SF", "PF"}:
+        return "NBA"
+    if pos & {"W", "LW", "RW"}:
+        return "NHL"
+    if pos & {"SS", "OF", "1B", "2B", "3B", "SP", "RP"}:
+        return "MLB"
     return "NBA"
 
 
 def build_players(proj, entries):
-    """Join Sim Savant projections to the site's player list (positions, teams, games)."""
+    """Join Sim Savant projections to the site's player list (positions, teams, games, site IDs)."""
     p = proj.copy()
+    for c, v in (("base", None), ("role", None), ("mult", 1.0)):
+        if c not in p:
+            p[c] = p["id"] if c == "base" else v
     if entries is None:
-        p["pos"], p["team"], p["game"], p["elig"], p["injury"] = "", "", "", [[]] * len(p), ""
+        p["pos"], p["team"], p["game"], p["injury"] = "", "", "", ""
+        p["elig"] = [[] for _ in range(len(p))]
+        p["site_id"] = p["base"]
         return p
-    pool = entries["pool"].drop_duplicates("id")
-    m = p.merge(pool.drop(columns="name"), on="id", how="left")
-    miss = m["team"].isna()
-    if miss.any():                                     # IDs differ (e.g. DraftKings): fall back to names
-        by_name = pool.assign(k=pool["name"].map(norm_name)).drop_duplicates("k").set_index("k")
-        for i in m.index[miss]:
-            k = norm_name(m.at[i, "name"])
-            if k in by_name.index:
-                row = by_name.loc[k]
-                for c in ("pos", "salary_site", "game", "team", "injury", "elig"):
-                    m.at[i, c] = row[c]
-                m.at[i, "site_id"] = row["id"]
-    if "site_id" not in m:
-        m["site_id"] = np.nan
-    m["site_id"] = m["site_id"].fillna(m["id"])
-    m["salary"] = m["salary"].fillna(m["salary_site"])
-    m["elig"] = m["elig"].apply(lambda x: x if isinstance(x, list) else [])
-    for c in ("pos", "team", "game", "injury"):
-        m[c] = m[c].fillna("")
+    slots = entries["slots"]
+    showdown = is_showdown(slots)
+    pool = entries["pool"].copy()
+    pool["k"] = pool["name"].map(norm_name)
+    pool["prole"] = pool["elig"].map(lambda el: next((slot_role(e) for e in el if slot_role(e)), None)
+                                     if el and all(slot_role(e) for e in el) else None)
+    info = pool.drop_duplicates("k").set_index("k")
+    by_id = pool.drop_duplicates("id").set_index("id")
+    rows = []
+    for r in p.to_dict("records"):
+        d = dict(r)
+        d["role"] = d["role"] if isinstance(d.get("role"), str) else None
+        src = by_id.loc[d["base"]] if d["base"] in by_id.index else (
+            info.loc[norm_name(d["name"].split(" (")[0])] if norm_name(d["name"].split(" (")[0]) in info.index
+            else None)
+        for c in ("pos", "game", "team", "injury"):
+            d[c] = src[c] if src is not None else ""
+        if d.get("salary") is None or d["salary"] != d["salary"]:
+            d["salary"] = src["salary_site"] if src is not None else np.nan
+        # the ID the site expects: DraftKings lists Captain and FLEX under different IDs
+        site_id = d["base"]
+        if src is not None:
+            k = norm_name(src["name"])
+            same = pool[(pool["k"] == k) & (pool["prole"].isna() if d["role"] is None
+                                            else pool["prole"] == d["role"])]
+            site_id = same["id"].iloc[0] if len(same) else src.name if src.name in by_id.index else d["base"]
+        d["site_id"] = site_id
+        if showdown:
+            d["elig"] = [x for x in slots if slot_role(x) == d["role"]]
+        else:
+            d["elig"] = list(src["elig"]) if src is not None and isinstance(src["elig"], list) else []
+        rows.append(d)
+    m = pd.DataFrame(rows)
+    m["opp"] = [_opp(g, t) for g, t in zip(m["game"], m["team"])]
     return m
+
+
+def _opp(game, team):
+    teams = [x for x in re.split(r"[@\s]+", str(game)) if x]
+    return next((x for x in teams[:2] if x != team), "") if team in teams[:2] else ""
+
+
+def resolve_lineups(uni, players):
+    """Map universe IDs onto player rows (DraftKings Captain IDs differ from FLEX IDs)."""
+    known = set(players["id"])
+    site_to_row = dict(zip(players["site_id"].astype(str), players["id"]))
+
+    def fix(pid):
+        if pid in known:
+            return pid
+        role = pid.split(":", 1)[0] if base_of(pid) != pid else None
+        raw = base_of(pid)
+        row = site_to_row.get(raw)
+        if row is None:
+            return pid
+        b = base_of(row)
+        return f"{role}:{b}" if role else b
+
+    uni = uni.copy()
+    uni["ids"] = uni["ids"].map(lambda ids: tuple(fix(i) for i in ids))
+    return uni
 
 
 # ---------------------------------------------------------------- sim results: who shows up
@@ -286,24 +392,41 @@ def suggest_core(report, top, size=2, min_top=20.0):
 
 
 def contains_all(lineups, core):
+    """Core entries: a plain player ID means 'in any spot'; 'MVP:<id>' means 'in the MVP spot'."""
     if not core:
         return np.ones(len(lineups), dtype=bool)
-    cs = set(core)
-    return lineups["ids"].map(lambda ids: cs.issubset(ids)).to_numpy()
+
+    def ok(ids):
+        b = bases(ids)
+        return all((c in ids) if base_of(c) != c else (c in b) for c in core)
+
+    return lineups["ids"].map(ok).to_numpy()
+
+
+def goalie_conflicts(ids, players):
+    """Skaters in the lineup who play against the lineup's goalie."""
+    pi = players.set_index("id")
+    gs = [i for i in ids if i in pi.index and pi.at[i, "pos"] == "G"]
+    if not gs:
+        return 0
+    opp = {pi.at[g, "opp"] for g in gs}
+    return sum(1 for i in ids if i in pi.index and pi.at[i, "pos"] != "G" and pi.at[i, "team"] in opp)
 
 
 # ---------------------------------------------------------------- building lineups (optimizer)
 class Builder:
     """Max-projection lineups with locked core players, via an integer program."""
 
-    def __init__(self, players, slots, cap, max_per_team):
+    def __init__(self, players, slots, cap, max_per_team, no_opp_goalie=False):
         self.p = players.reset_index(drop=True)
         self.slots = list(slots)
         self.cap = cap
         self.pairs = [(i, s) for i in range(len(self.p)) for s, name in enumerate(self.slots)
                       if name in self.p.at[i, "elig"]]
         P, S, V = len(self.p), len(self.slots), len(self.pairs)
-        A_slot, A_play = lil_matrix((S, V)), lil_matrix((P, V))
+        self.base_list = sorted(set(self.p["base"]))
+        bix = {b: k for k, b in enumerate(self.base_list)}
+        A_slot, A_play, A_base = lil_matrix((S, V)), lil_matrix((P, V)), lil_matrix((len(self.base_list), V))
         sal = np.zeros(V)
         teams = sorted(t for t in self.p["team"].unique() if t)
         A_team = lil_matrix((len(teams), V))
@@ -311,29 +434,51 @@ class Builder:
         for v, (i, s) in enumerate(self.pairs):
             A_slot[s, v] = 1
             A_play[i, v] = 1
+            A_base[bix[self.p.at[i, "base"]], v] = 1
             sal[v] = self.p.at[i, "salary"]
             t = self.p.at[i, "team"]
             if t in tix:
                 A_team[tix[t], v] = 1
-        self.A_slot, self.A_play, self.sal, self.A_team = A_slot.tocsr(), A_play.tocsr(), sal, A_team.tocsr()
-        self.max_per_team = max_per_team
+        self.A_slot, self.A_play, self.A_base = A_slot.tocsr(), A_play.tocsr(), A_base.tocsr()
+        self.sal, self.A_team, self.max_per_team = sal, A_team.tocsr(), max_per_team
+        self.bix = bix
+        # NHL: no skaters facing your own goalie  ->  (opposing skaters) + 9 * goalie <= 9
+        self.A_goalie = None
+        if no_opp_goalie and "pos" in self.p and (self.p["pos"] == "G").any():
+            goalies = [i for i in range(P) if self.p.at[i, "pos"] == "G"]
+            A = lil_matrix((len(goalies), V))
+            for k, g in enumerate(goalies):
+                opp = self.p.at[g, "opp"]
+                for v, (i, s) in enumerate(self.pairs):
+                    if i == g:
+                        A[k, v] = S
+                    elif opp and self.p.at[i, "team"] == opp and self.p.at[i, "pos"] != "G":
+                        A[k, v] = 1
+            self.A_goalie = A.tocsr()
 
     def solve(self, values, lock=(), ban=(), min_salary=0):
         V = len(self.pairs)
         c = -np.array([values[i] for i, _ in self.pairs])
-        lo_p = np.zeros(len(self.p))
-        hi_p = np.ones(len(self.p))
+        lo_p, hi_p = np.zeros(len(self.p)), np.ones(len(self.p))
+        lo_b, hi_b = np.zeros(len(self.base_list)), np.ones(len(self.base_list))
         idx = {pid: i for i, pid in enumerate(self.p["id"])}
-        for pid in lock:
-            if pid in idx:
+        for pid in lock:          # plain ID = this player in any spot; 'MVP:<id>' = in that spot
+            if base_of(pid) == pid and pid in self.bix:
+                lo_b[self.bix[pid]] = 1
+            elif pid in idx:
                 lo_p[idx[pid]] = 1
         for pid in ban:
-            if pid in idx:
+            if base_of(pid) == pid and pid in self.bix:
+                hi_b[self.bix[pid]] = 0
+            elif pid in idx:
                 hi_p[idx[pid]] = 0
         cons = [LinearConstraint(self.A_slot, 1, 1), LinearConstraint(self.A_play, lo_p, hi_p),
+                LinearConstraint(self.A_base, lo_b, hi_b),
                 LinearConstraint(self.sal.reshape(1, -1), min_salary, self.cap)]
         if self.A_team.shape[0]:
             cons.append(LinearConstraint(self.A_team, 0, self.max_per_team))
+        if self.A_goalie is not None:
+            cons.append(LinearConstraint(self.A_goalie, 0, len(self.slots)))
         res = milp(c, constraints=cons, integrality=np.ones(V), bounds=Bounds(0, 1),
                    options={"time_limit": 5})
         if res.x is None:
@@ -345,15 +490,22 @@ class Builder:
         return tuple(self.p.at[by_slot[s], "id"] for s in range(len(self.slots)))
 
 
-def build_lineups(players, slots, cap, max_per_team, core, ban, n, noise, min_salary, seed=0):
-    """n lineups around the core: each solve uses projections jittered by `noise` so the builds differ."""
+def max_per_team_for(site, slots):
+    return len(slots) - 1 if is_showdown(slots) else MAX_PER_TEAM[site]   # single game: both teams needed
+
+
+def build_lineups(players, slots, cap, max_per_team, core, ban, n, noise, min_salary, seed=0,
+                  no_opp_goalie=False):
+    """n lineups around the core: each solve uses projections jittered by `noise` so the builds differ.
+    The jitter is per player, so a player's MVP and regular versions move together."""
     usable = players[(players["proj"] > 0) & players["elig"].map(len).gt(0)]
-    b = Builder(usable, slots, cap, max_per_team)
+    b = Builder(usable, slots, cap, max_per_team, no_opp_goalie=no_opp_goalie)
     rng = np.random.default_rng(seed)
-    base = b.p["proj"].to_numpy()
+    base_proj = b.p["proj"].to_numpy()
+    bidx = b.p["base"].map(b.bix).to_numpy()
     out, seen = [], set()
     for k in range(n * 2):
-        vals = base if k == 0 else base * np.exp(noise * rng.standard_normal(len(base)))
+        vals = base_proj if k == 0 else base_proj * np.exp(noise * rng.standard_normal(len(b.base_list)))[bidx]
         ids = b.solve(vals, lock=core, ban=ban, min_salary=min_salary)
         if ids is None:
             if k == 0:
@@ -384,8 +536,13 @@ def build_field(players, slots, cap, max_per_team, n, min_frac=None, iters=4, se
     P = len(p)
     sal = p["salary"].to_numpy(float)
     teams = p["team"].to_numpy()
-    own = p["own"].fillna(0.5).clip(lower=0.2).to_numpy(float)
-    own = own * (len(slots) * 100 / own.sum())         # ownership should add up to slots x 100%
+    own = p["own"].fillna(0.5).clip(lower=0.2).to_numpy(float).copy()
+    roles = p["role"].fillna("").to_numpy() if "role" in p else np.array([""] * P)
+    for ro in set(roles):                               # each spot type's ownership adds up to its slots x 100%
+        n_sl = sum(1 for x in slots if (slot_role(x) or "") == ro) or len(slots)
+        m_ = roles == ro
+        own[m_] = own[m_] * (n_sl * 100 / own[m_].sum())
+    base_ix = pd.factorize(p["base"] if "base" in p else p["id"])[0]
     elig = [[i for i in range(P) if name in p.at[i, "elig"]] for name in slots]
     order = sorted(range(len(slots)), key=lambda s: len(elig[s]))   # scarcest spot first
     min_sal = sal.min()
@@ -400,7 +557,7 @@ def build_field(players, slots, cap, max_per_team, n, min_frac=None, iters=4, se
             ok = True
             for k, s in enumerate(order):
                 left = len(slots) - k - 1
-                cand = [i for i in elig[s] if i not in used and total + sal[i] + left * min_sal <= cap
+                cand = [i for i in elig[s] if base_ix[i] not in used and total + sal[i] + left * min_sal <= cap
                         and tcount[teams[i]] < max_per_team]
                 if not cand:
                     ok = False
@@ -408,7 +565,7 @@ def build_field(players, slots, cap, max_per_team, n, min_frac=None, iters=4, se
                 ww = w[cand]
                 i = cand[rng.choice(len(cand), p=ww / ww.sum())]
                 pick[s], total = i, total + sal[i]
-                used.add(i)
+                used.add(base_ix[i])
                 tcount[teams[i]] += 1
             if ok and total >= cap * min_frac:
                 lineups.append(pick)
@@ -425,21 +582,40 @@ def build_field(players, slots, cap, max_per_team, n, min_frac=None, iters=4, se
 
 # ---------------------------------------------------------------- contest sim
 def simulate_scores(players, sport, n_sims, seed=2, model=None):
-    """Correlated fantasy scores: one row per sim, one column per player."""
+    """Correlated fantasy scores: one row per sim, one column per player row.
+    Single-game MVP / Captain rows score their multiplier x the same player's outcome.
+    NHL goalies go the opposite way of the skaters they face (and of high-scoring games)."""
     m = {**SPORT_MODEL.get(sport, SPORT_MODEL["NBA"]), **(model or {})}
     rng = np.random.default_rng(seed)
-    P = len(players)
-    proj = players["proj"].clip(lower=0).to_numpy(float)
-    teams = players["team"].replace("", "?").to_numpy()
-    games = players["game"].replace("", "?").to_numpy()
-    tu, ti = np.unique(teams, return_inverse=True)
+    p = players.reset_index(drop=True)
+    base = p["base"] if "base" in p else p["id"]
+    mult = p["mult"].fillna(1.0).to_numpy(float) if "mult" in p else np.ones(len(p))
+    b_codes, b_uni = pd.factorize(base)
+    first = pd.Series(range(len(p))).groupby(b_codes).first().to_numpy()   # one row per player
+    bp = p.iloc[first].reset_index(drop=True)
+    B = len(bp)
+    proj = (bp["proj"].clip(lower=0).to_numpy(float) / mult[first])
+    teams = bp["team"].replace("", "?").to_numpy()
+    games = bp["game"].replace("", "?").to_numpy()
+    opps = bp["opp"].replace("", "?").to_numpy() if "opp" in bp else np.array(["?"] * B)
+    goalie = (bp["pos"] == "G").to_numpy() if sport == "NHL" and "pos" in bp else np.zeros(B, bool)
+    tu = np.unique(np.concatenate([teams, opps]))
+    t_ix = {t: k for k, t in enumerate(tu)}
+    ti = np.array([t_ix[t] for t in teams])
+    oi = np.array([t_ix[t] for t in opps])
     gu, gi = np.unique(games, return_inverse=True)
     a, g = m["team"], m["game"]
-    z = (np.sqrt(max(1 - a - g, 0.05)) * rng.standard_normal((n_sims, P))
-         + np.sqrt(a) * rng.standard_normal((n_sims, len(tu)))[:, ti]
-         + np.sqrt(g) * rng.standard_normal((n_sims, len(gu)))[:, gi])
+    T = rng.standard_normal((n_sims, len(tu)))
+    G = rng.standard_normal((n_sims, len(gu)))
+    z = np.sqrt(max(1 - a - g, 0.05)) * rng.standard_normal((n_sims, B)) + np.sqrt(a) * T[:, ti] + np.sqrt(g) * G[:, gi]
+    if goalie.any():
+        c_opp = 0.30          # how strongly the other team's scoring hurts the goalie
+        zg = (np.sqrt(max(1 - 0.10 - c_opp - g, 0.05)) * rng.standard_normal((n_sims, B))
+              + np.sqrt(0.10) * T[:, ti] - np.sqrt(c_opp) * T[:, oi] - np.sqrt(g) * G[:, gi])
+        z[:, goalie] = zg[:, goalie]
     sigma = np.sqrt(np.log(1 + m["cv"] ** 2))
-    return proj * np.exp(sigma * z - sigma ** 2 / 2)
+    base_scores = proj * np.exp(sigma * z - sigma ** 2 / 2)
+    return base_scores[:, b_codes] * mult
 
 
 def incidence(lineups, id_index):
@@ -510,7 +686,7 @@ def pick_set(lineups, sim, n, max_shared, ev_order):
     cand, above, pay = sim["cand"], sim["above"], sim["pay"]
     top = len(pay) - 1
     chosen = []
-    sets = [set(l) for l in lineups]
+    sets = [bases(l) for l in lineups]
     for _ in range(min(n, len(lineups))):
         beat_c = np.zeros(cand.shape, dtype=np.int32)          # chosen entries that beat each candidate
         for t in chosen:
@@ -540,8 +716,8 @@ def pick_for_entries(ranked, entries, max_shared):
         for ids in ranked:
             if len(chosen) >= len(grp):
                 break
-            s = set(ids)
-            if all(len(s & set(c)) <= max_shared for c in chosen):
+            s = bases(ids)
+            if all(len(s & bases(c)) <= max_shared for c in chosen):
                 chosen.append(ids)
         for eid, ids in zip(grp["entry_id"], chosen):
             picks[eid] = ids
